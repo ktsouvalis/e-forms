@@ -96,7 +96,7 @@ class FilesController extends Controller
         return response()->json(['success'=>'Directory deleted successfully'], 200);   
     }
 
-    public function download_directory_as_zip($directory) {
+    public function download_directory_as_zip($directory, $exclude = []) {
         set_time_limit(0);
         ini_set('max_execution_time', 0);
 
@@ -117,6 +117,9 @@ class FilesController extends Controller
         $files = Storage::allFiles($directory);
         foreach ($files as $file) {
             $relativePath = str_replace($directory . '/', '', $file);
+            foreach($exclude as $ex){
+                if(Str::startsWith($relativePath, $ex.'/')) continue 2;
+            }
             $zip->addFile(Storage::path($file), $relativePath);
         }
         $zip->close();

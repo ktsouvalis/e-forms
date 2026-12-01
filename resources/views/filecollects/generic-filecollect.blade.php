@@ -280,7 +280,33 @@
                         </form>
                     @endif
 
-                    @if($filecollect->template_file)
+                    @php
+                        $isPrefilled = $filecollect->template_mode == 'prefilled' && Auth::guard('school')->check();
+                        if($isPrefilled){
+                            $myCode = Auth::guard('school')->user()->code;
+                            $prefilledExists = \Illuminate\Support\Facades\Storage::disk('local')
+                                ->exists("file_collects/$filecollect->id/prefilled/$myCode.xlsx");
+                        }
+                    @endphp
+
+                    @if($isPrefilled)
+                        <div class="d-flex align-items-center mb-3 {{ $filecollect->base_file ? 'mt-4' : '' }}">
+                            <div class="file-icon xlsx"><i class="bi bi-file-excel"></i></div>
+                            <div class="flex-grow-1">
+                                <div class="fw-semibold">Προσυμπληρωμένο αρχείο σχολείου:</div>
+                                <small class="text-muted">{{ $myCode }}.xlsx</small>
+                            </div>
+                        </div>
+                        @if($prefilledExists)
+                            <a href="{{ url("/filecollects/download_prefilled/$filecollect->id") }}" class="btn btn-outline-primary btn-sm w-100">
+                                <i class="bi bi-download me-2"></i>Λήψη
+                            </a>
+                        @else
+                            <div class="alert alert-warning small mb-0">
+                                Δεν έχει δημιουργηθεί προσυμπληρωμένο αρχείο για το σχολείο σας. Επικοινωνήστε με τον διαχειριστή.
+                            </div>
+                        @endif
+                    @elseif($filecollect->template_file)
                         @php
                             $icon = "bi-download";
                             $iconClass = "";

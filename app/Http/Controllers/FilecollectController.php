@@ -21,6 +21,7 @@ use App\Http\Controllers\FilesController;
 use Illuminate\Support\Facades\Validator;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
+use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 
 class FilecollectController extends Controller
 {
@@ -104,6 +105,17 @@ class FilecollectController extends Controller
             return back()->with('failure', 'Κάποιο πρόβλημα προέκυψε (files). Ενημερώστε τον διαχειριστή του συστήματος.');
         }
         Log::channel('files')->info(Auth::user()->username." filecollect $filecollect->id update $type success");
+        
+        if($type == 'template' && $filecollect->template_mode == 'prefilled'){
+            try{
+                $res = $this->split_prefilled_template($filecollect);
+            }
+            catch(\Throwable $e){
+                Log::channel('files')->error(Auth::user()->username." filecollect $filecollect->id split template: ".$e->getMessage());
+                return back()->with('failure', $e->getMessage());
+            }
+            return back()->with('success', $msg.' ενημερώθηκε. Δημιουργήθηκαν '.$res['files'].' αρχεία σχολείων (στήλη κωδικού: '.$res['column'].', γραμμές επικεφαλίδας: '.$res['headers'].'). Παραλείφθηκαν '.$res['skipped'].' κωδικοί που δεν υπάρχουν στη βάση.');
+        }
         return back()->with('success', $msg.' ενημερώθηκε');
     }
 
@@ -126,6 +138,179 @@ class FilecollectController extends Controller
             ]);
     }
 
+    private function split_prefilled_template(Filecollect $filecollect){
+        set_time_limit(0);
+        $path = storage_path("app/file_collects/$filecollect->id/".$filecollect->template_file);
+        if(strtolower(pathinfo($path, PATHINFO_EXTENSION)) !== 'xlsx')
+            throw new Exception('Στο προσυμπληρωμένο πρότυπο πρέπει να ανεβάσετε αρχείο .xlsx');
+
+        $spreadsheet = IOFactory::createReader('Xlsx')->load($path);
+        $sheet = $spreadsheet->getActiveSheet();
+        $rows = $sheet->toArray(null, true, false, false);
+
+        // 1. στήλες με 7ψήφιους κωδικούς
+        $candidates = [];
+        foreach($rows as $r => $row){
+            foreach($row as $c => $val){
+                $val = trim((string)$val);
+                if(preg_match('/^\d{7}$/', $val)) $candidates[$c][] = $val;
+            }
+        }
+        if(!$candidates)
+            throw new Exception('Δεν βρέθηκε στήλη με 7ψήφιους κωδικούς σχολείων.');
+
+        // 2. επιλογή στήλης
+        $best = null; $bestScore = [-1, -1];
+        foreach($candidates as $c => $codes){
+            $score = [School::whereIn('code', array_unique($codes))->count(), count($codes)];
+            if($score > $bestScore){ $bestScore = $score; $best = $c; }
+        }
+
+        // 3. κωδικοί που υπάρχουν στη βάση
+        $allCodes = [];
+        foreach($rows as $row){
+            $code = trim((string)($row[$best] ?? ''));
+            if(preg_match('/^\d{7}$/', $code)) $allCodes[$code] = true;
+        }
+        $known = array_flip(
+            School::whereIn('code', array_keys($allCodes))->pluck('code')->map(fn($c) => (string)$c)->all()
+        );
+
+        // 4. πρώτη γραμμή δεδομένων: πρώτη γραμμή με 7ψήφιο κωδικό που
+        //    ακολουθείται κι από άλλη γραμμή με 7ψήφιο κωδικό (αποφεύγει μεμονωμένες
+        //    τιμές μέσα στις επικεφαλίδες, π.χ. αρίθμηση στηλών)
+        // $isCode = function($r) use ($rows, $best){
+        //     return isset($rows[$r]) && preg_match('/^\d{7}$/', trim((string)($rows[$r][$best] ?? '')));
+        // };
+        // $firstDataRow = null;
+        // foreach($rows as $r => $row){
+        //     if($isCode($r) && ($isCode($r + 1) || !isset($rows[$r + 1]))){
+        //         $firstDataRow = $r + 1;
+        //         break;
+        //     }
+        // }
+        // if($firstDataRow === null)
+        //     throw new Exception('Δεν εντοπίστηκε η αρχή του πίνακα δεδομένων.');
+        // $headerEnd = $firstDataRow - 1;
+
+        ////////////////////////////////////////////////////////////////////////////////////////////////
+        //////    Hardcoded αντικατάσταση βήματος 4 για εντοπισμό επικεφαλίδων ///////////////////////
+        ///////////////////////////////////////////////////////////////////////////////////////////////
+        // 4. γραμμές επικεφαλίδας (σταθερός αριθμός)
+        $headerEnd = 3;
+        // 5. ομαδοποίηση γραμμών δεδομένων
+        $groups = [];
+        $skipped = [];
+        foreach($rows as $r => $row){
+            if($r + 1 <= $headerEnd) continue;
+            $code = trim((string)($row[$best] ?? ''));
+            if(!preg_match('/^\d{7}$/', $code)) continue;
+            if(isset($known[$code])) $groups[$code][] = $r + 1;
+            else $skipped[$code] = true;
+        }
+
+        if(!$groups)
+            throw new Exception('Κανένας από τους κωδικούς του αρχείου δεν υπάρχει στη βάση σχολείων.');    
+
+        // 6. φάκελος
+        $dir = storage_path("app/file_collects/$filecollect->id/prefilled");
+        if(is_dir($dir)) array_map('unlink', glob("$dir/*.xlsx"));
+        else mkdir($dir, 0775, true);
+
+        $maxCol = Coordinate::columnIndexFromString($sheet->getHighestColumn());
+        $mergeCells = array_values($sheet->getMergeCells());
+
+        // 7. νέο καθαρό αρχείο ανά σχολείο
+        foreach($groups as $code => $rowNums){
+            $new = new Spreadsheet();
+            $ns = $new->getActiveSheet();
+            $ns->setTitle($sheet->getTitle());
+
+            // πλάτη στηλών
+            for($c = 1; $c <= $maxCol; $c++){
+                $col = Coordinate::stringFromColumnIndex($c);
+                $dim = $sheet->getColumnDimension($col);
+                if($dim->getWidth() > 0) $ns->getColumnDimension($col)->setWidth($dim->getWidth());
+                $ns->getColumnDimension($col)->setVisible($dim->getVisible());
+            }
+
+            // αντιστοίχιση γραμμών: αρχική => νέα
+            $map = [];
+            for($r = 1; $r <= $headerEnd; $r++) $map[$r] = $r;
+            $t = $headerEnd + 1;
+            foreach($rowNums as $r) $map[$r] = $t++;
+
+            // τιμές, μορφοποίηση, ύψη γραμμών
+            foreach($map as $srcRow => $dstRow){
+                $h = $sheet->getRowDimension($srcRow)->getRowHeight();
+                if($h > 0) $ns->getRowDimension($dstRow)->setRowHeight($h);
+                for($c = 1; $c <= $maxCol; $c++){
+                    $colL = Coordinate::stringFromColumnIndex($c);
+                    $srcCoord = $colL.$srcRow;
+                    $dstCoord = $colL.$dstRow;
+                    $val = $rows[$srcRow - 1][$c - 1] ?? null;
+                    if($val !== null && $val !== '') $ns->setCellValue($dstCoord, $val);
+                    $ns->getStyle($dstCoord)->applyFromArray($sheet->getStyle($srcCoord)->exportArray());
+                }
+            }
+
+            // συγχωνεύσεις (επικεφαλίδες και γραμμή σχολείου)
+            foreach($mergeCells as $range){
+                [[$c1, $r1], [$c2, $r2]] = Coordinate::rangeBoundaries($range);
+                if($r2 <= $headerEnd){
+                    $ns->mergeCells($range);
+                }
+                elseif($r1 == $r2 && isset($map[$r1])){
+                    $ns->mergeCells(Coordinate::stringFromColumnIndex($c1).$map[$r1].':'.Coordinate::stringFromColumnIndex($c2).$map[$r1]);
+                }
+            }
+
+            // προβολή
+            if($headerEnd > 0) $ns->freezePane('A'.($headerEnd + 1));
+            $ns->setSelectedCells('A1');
+
+            (new Xlsx($new))->save("$dir/$code.xlsx");
+            $new->disconnectWorksheets();
+            unset($new, $ns);
+            gc_collect_cycles();
+        }
+        $spreadsheet->disconnectWorksheets();
+
+        return [
+            'files' => count($groups),
+            'column' => Coordinate::stringFromColumnIndex($best + 1),
+            'headers' => $headerEnd,
+            'skipped' => count($skipped),
+        ];
+    }
+
+    public function download_prefilled(Filecollect $filecollect, $code = null){
+        if(Auth::guard('school')->check()){
+            // σχολείο (και impersonation): μόνο το δικό του αρχείο
+            $school = Auth::guard('school')->user();
+            $stake = $filecollect->stakeholders
+                ->where('stakeholder_id', $school->id)
+                ->where('stakeholder_type', 'App\Models\School')->first();
+            if(!$stake || !$filecollect->visible) abort(403);
+            $code = $school->code;
+        }
+        elseif(Auth::check()){
+            // διαχειριστής: οποιοδήποτε σχολείο της συλλογής του
+            $this->authorize('view', $filecollect);
+        }
+        else abort(403);
+
+        if($filecollect->template_mode !== 'prefilled' || !preg_match('/^\d{7}$/', (string)$code))
+            abort(404);
+
+        $file = "file_collects/$filecollect->id/prefilled/$code.xlsx";
+        if(!Storage::disk('local')->exists($file))
+            return back()->with('failure', 'Δεν υπάρχει προσυμπληρωμένο αρχείο για αυτό το σχολείο. Επικοινωνήστε με τον διαχειριστή.');
+
+        while(ob_get_level()) ob_end_clean();
+        return Storage::disk('local')->download($file, "$code.xlsx");
+    }
+
     public function delete_admin_file(Filecollect $filecollect, $type){
         $typefile = $type."_file";
         $filename = $filecollect->$typefile;
@@ -136,6 +321,10 @@ class FilecollectController extends Controller
             $filecollect->$typefile = null;
             $filecollect->save();
             Log::channel('files')->info(Auth::user()->username." filecollect $filecollect->id delete $type success");
+            if($type == 'template'){
+                $d = storage_path("app/file_collects/$filecollect->id/prefilled");
+                if(is_dir($d)){ array_map('unlink', glob("$d/*")); rmdir($d); }
+            }
             return back()->with('success', 'Το αρχείο διαγράφηκε');
         }
         else{
@@ -215,6 +404,9 @@ class FilecollectController extends Controller
         $filecollect->fileMime = json_encode(array('pdf'=>$incomingFields['no_of_pdf_files'], 'docx'=>$incomingFields['no_of_docx_files'], 'xlsx'=>$incomingFields['no_of_xlsx_files']));
         $filecollect->name = $incomingFields['name'];
         $filecollect->closes_at = $incomingFields['closes_at'];
+        $filecollect->template_mode = in_array($request->input('template_mode'), ['blank', 'prefilled'])
+        ? $request->input('template_mode')
+        : 'blank';
         $filecollect->no_of_files = $incomingFields['no_of_pdf_files']+ $incomingFields['no_of_docx_files']+ $incomingFields['no_of_xlsx_files'];
         $edited=false;
             
@@ -472,7 +664,7 @@ class FilecollectController extends Controller
     public function download_directory(Request $request, Filecollect $filecollect){
         $directory = 'file_collects/' . $filecollect->id;
         $helper = new FilesController;
-        $files = $helper->download_directory_as_zip($directory);
+        $files = $helper->download_directory_as_zip($directory, ['prefilled']);
 
         if($files->getStatusCode()=='500'){
             Log::channel('files')->error(Auth::user()->username." failed to download filecollect $filecollect->id: ".json_decode($files->getContent(),true)['error']);

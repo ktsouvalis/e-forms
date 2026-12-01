@@ -195,6 +195,20 @@
                     <input name="no_of_docx_files" type="number" class="form-control" required value="{{$docxCount}}"><br>
                 </div>
                 <div class="input-group">
+                    <span class="input-group-text text-wrap w-25">Τύπος προτύπου</span>
+                    <div class="form-control">
+                        <div class="btn-group" role="group">
+                            <input type="radio" class="btn-check" name="template_mode" id="tm_blank" value="blank" autocomplete="off"
+                                {{ ($filecollect->template_mode ?? 'blank') == 'blank' ? 'checked' : '' }}>
+                            <label class="btn btn-outline-primary" for="tm_blank">Κενό πρότυπο</label>
+
+                            <input type="radio" class="btn-check" name="template_mode" id="tm_prefilled" value="prefilled" autocomplete="off"
+                                {{ ($filecollect->template_mode ?? 'blank') == 'prefilled' ? 'checked' : '' }}>
+                            <label class="btn btn-outline-primary" for="tm_prefilled">Προσυμπληρωμένο πρότυπο (μόνο .xlsx) για κάθε σχολείο</label>
+                        </div>
+                    </div>
+                </div>
+                <div class="input-group">
                     <button type="submit" class="btn btn-primary bi bi-save m-2"> Αποθήκευση αλλαγών</button>
                     <a href="{{url("/filecollects/$filecollect->id/edit")}}" class="btn btn-outline-secondary bi bi-arrow-counterclockwise m-2"> Αναίρεση αλλαγών</a>
                 </div>

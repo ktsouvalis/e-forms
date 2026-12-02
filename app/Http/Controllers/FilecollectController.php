@@ -691,7 +691,170 @@ class FilecollectController extends Controller
         return back()->with('success', 'Ο αριθμός γραμμών αποθηκεύτηκε');
     }
 
+    private const PREFILLED_HEADER_ROWS = 3;
+
+    private function extract_prefilled_summary(Filecollect $filecollect){
+        set_time_limit(0);
+        $hdr = self::PREFILLED_HEADER_ROWS;
+        $directory = storage_path("app/file_collects/$filecollect->id");
+        $templatePath = "$directory/".$filecollect->template_file;
+        if(!$filecollect->template_file || !is_file($templatePath))
+            return back()->with('failure', 'Δεν βρέθηκε το αρχείο προτύπου.');
+
+        // --- πρότυπο: επικεφαλίδες, πλάτη, merges, στυλ ---
+        $tplBook = IOFactory::createReader('Xlsx')->load($templatePath);
+        $tpl = $tplBook->getActiveSheet();
+        $maxCol = Coordinate::columnIndexFromString($tpl->getHighestColumn());
+        $lastCol = Coordinate::stringFromColumnIndex($maxCol);
+        $norm = fn($v) => trim((string)$v);
+        $tplSig = array_map($norm, $tpl->rangeToArray("A{$hdr}:{$lastCol}{$hdr}", null, true, false, false)[0]);
+
+        $outBook = new Spreadsheet();
+        $out = $outBook->getActiveSheet();
+        $out->setTitle($tpl->getTitle());
+
+        $dataStyle = [];
+        for($c = 1; $c <= $maxCol; $c++){
+            $L = Coordinate::stringFromColumnIndex($c);
+            $dim = $tpl->getColumnDimension($L);
+            if($dim->getWidth() > 0) $out->getColumnDimension($L)->setWidth($dim->getWidth());
+            $out->getColumnDimension($L)->setVisible($dim->getVisible());
+            for($r = 1; $r <= $hdr; $r++){
+                $v = $tpl->getCell($L.$r)->getValue();
+                if($v !== null && $v !== '') $out->setCellValue($L.$r, $v);
+                $out->getStyle($L.$r)->applyFromArray($tpl->getStyle($L.$r)->exportArray());
+            }
+            $ds = $tpl->getStyle($L.($hdr + 1))->exportArray(); // στυλ 1ης γραμμής δεδομένων
+            unset($ds['fill']);                                  // χωρίς γέμισμα
+            if(isset($ds['font'])) unset($ds['font']['color']);  // χωρίς χρώμα γραμματοσειράς
+            $dataStyle[$c] = $ds;
+        }
+        for($r = 1; $r <= $hdr; $r++){
+            $h = $tpl->getRowDimension($r)->getRowHeight();
+            if($h > 0) $out->getRowDimension($r)->setRowHeight($h);
+        }
+        foreach($tpl->getMergeCells() as $range){
+            [[$c1, $r1], [$c2, $r2]] = Coordinate::rangeBoundaries($range);
+            if($r2 <= $hdr) $out->mergeCells($range);
+        }
+        $out->freezePane('A'.($hdr + 1));
+        $tplBook->disconnectWorksheets();
+        unset($tplBook, $tpl);
+
+        // --- σχολεία της συλλογής, ταξινομημένα κατά κωδικό ---
+        $stakes = $filecollect->stakeholders->where('stakeholder_type', 'App\Models\School');
+        $schools = School::whereIn('id', $stakes->pluck('stakeholder_id'))->get()->keyBy('id');
+        $stakes = $stakes->filter(fn($s) => $schools->has($s->stakeholder_id))
+                        ->sortBy(fn($s) => (string)$schools[$s->stakeholder_id]->code);
+
+        $outRow = $hdr + 1;
+        $log = [];
+        foreach($stakes as $stake){
+            $school = $schools[$stake->stakeholder_id];
+            $code = (string)$school->code;
+            $entry = ['code' => $code, 'name' => $school->name, 'status' => '', 'rows' => '', 'file' => ''];
+
+            $files = is_array($stake->file) ? $stake->file : json_decode($stake->file, true);
+            if(empty($files) || !is_array($files)){
+                $entry['status'] = 'Δεν υπέβαλε'; $log[] = $entry; continue;
+            }
+            if(!empty($files[0]['blank'])){
+                $entry['status'] = 'Κενή δήλωση (χωρίς αρχείο)'; $log[] = $entry; continue;
+            }
+
+            $fname = null;
+            foreach($files as $f){
+                $n = $f['filename'] ?? '';
+                if(preg_match('/^'.preg_quote($code, '/').'_filecollect'.$filecollect->id.'\(\d+\)\.xlsx$/i', $n)){ $fname = $n; break; }
+            }
+            $path = $fname ? "$directory/$fname" : null;
+            if(!$path || !is_file($path)){
+                $entry['status'] = 'Δεν βρέθηκε αρχείο xlsx'; $log[] = $entry; continue;
+            }
+            $entry['file'] = $fname;
+
+            try{
+                $reader = IOFactory::createReader('Xlsx');
+                $reader->setReadDataOnly(true);
+                $book = $reader->load($path);
+                $ws = $book->getActiveSheet();
+
+                $sig = array_map($norm, $ws->rangeToArray("A{$hdr}:{$lastCol}{$hdr}", null, true, false, false)[0]);
+                if($sig !== $tplSig || Coordinate::columnIndexFromString($ws->getHighestDataColumn()) > $maxCol){
+                    $entry['status'] = 'Άλλαξε η δομή του αρχείου (δεν συμπεριλήφθηκε)';
+                }
+                else{
+                    $rows = [];
+                    $hr = $ws->getHighestDataRow();
+                    if($hr > $hdr){
+                        $data = $ws->rangeToArray('A'.($hdr + 1).":{$lastCol}{$hr}", null, true, false, false);
+                        foreach($data as $row){
+                            if(array_filter($row, fn($v) => trim((string)$v) !== '')) $rows[] = $row;
+                        }
+                    }
+                    if($rows) $entry['status'] = 'Υπέβαλε';
+                    else{
+                        $rows[] = array_fill(0, $maxCol, null); // κενός πίνακας -> μία κενή γραμμή
+                        $entry['status'] = 'Υπέβαλε κενό πίνακα';
+                    }
+                    $first = $outRow;
+                    foreach($rows as $row){
+                        $out->fromArray($row, null, 'A'.$outRow);
+                        $outRow++;
+                    }
+                    $entry['rows'] = ($first == $outRow - 1) ? (string)$first : $first.'–'.($outRow - 1);
+                }
+            }
+            catch(\Exception $e){
+                Log::channel('files')->error(Auth::user()->username." failed to extract file $path: ".$e->getMessage());
+                $entry['status'] = 'Σφάλμα ανάγνωσης αρχείου';
+            }
+            finally{
+                if(isset($book)) $book->disconnectWorksheets();
+                unset($book, $ws, $reader);
+                gc_collect_cycles();
+            }
+            $log[] = $entry;
+        }
+
+        // μορφοποίηση δεδομένων (μία φορά ανά στήλη)
+        if($outRow > $hdr + 1){
+            for($c = 1; $c <= $maxCol; $c++){
+                $L = Coordinate::stringFromColumnIndex($c);
+                $out->getStyle($L.($hdr + 1).':'.$L.($outRow - 1))->applyFromArray($dataStyle[$c]);
+            }
+        }
+
+        // φύλλο ελέγχου
+        $ls = $outBook->createSheet();
+        $ls->setTitle('Έλεγχος');
+        $ls->fromArray(['Κωδικός', 'Σχολείο', 'Κατάσταση', 'Γραμμές στο συγκεντρωτικό', 'Αρχείο'], null, 'A1');
+        $ls->getStyle('A1:E1')->getFont()->setBold(true);
+        $i = 2;
+        foreach($log as $e){
+            $ls->setCellValueExplicit("A$i", $e['code'], \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
+            $ls->setCellValue("B$i", $e['name']);
+            $ls->setCellValue("C$i", $e['status']);
+            $ls->setCellValueExplicit("D$i", $e['rows'], \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
+            $ls->setCellValue("E$i", $e['file']);
+            $i++;
+        }
+        foreach(['A', 'B', 'C', 'D', 'E'] as $L) $ls->getColumnDimension($L)->setAutoSize(true);
+
+        $outBook->setActiveSheetIndex(0);
+        $newFilePath = "$directory/filecollect".$filecollect->id."_extracted_data.xlsx";
+        (new Xlsx($outBook))->save($newFilePath);
+        $outBook->disconnectWorksheets();
+        unset($outBook, $out, $ls);
+        gc_collect_cycles();
+        while(ob_get_level()) ob_end_clean();
+        return response()->download($newFilePath)->deleteFileAfterSend(true);
+    }
+
     public function extract_xlsx_file(Request $request, Filecollect $filecollect){
+        if(($filecollect->template_mode ?? 'blank') === 'prefilled')
+            return $this->extract_prefilled_summary($filecollect);
+
         $directory = storage_path("app/file_collects/$filecollect->id");
         $files = scandir($directory);
         $excelFiles = array_filter($files, function ($file) {

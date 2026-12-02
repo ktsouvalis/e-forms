@@ -278,7 +278,7 @@
             </div>
             <hr>
         
-        @if(Auth::user()->isAdmin() and $xlsxCount==1)
+        @if(Auth::user()->isAdmin() and $xlsxCount==1 and ($filecollect->template_mode ?? 'blank') !== 'prefilled')
        
             <form action="{{url("/filecollects/num_of_lines/$filecollect->id")}}" method="post" >
                 @csrf
@@ -498,7 +498,7 @@
                     @csrf
                     <button type="submit" class="btn btn-success bi bi-cloud-download" > Λήψη αρχείων</button>
                 </form>
-                @if(Auth::user()->isAdmin() and $filecollect->lines_to_extract)
+                @if(Auth::user()->isAdmin() and (($filecollect->template_mode ?? 'blank') === 'prefilled' or $filecollect->lines_to_extract))
                 <form action="{{url("/filecollects/extract_xlsx_file/$filecollect->id")}}" method="post" data-export>
                     @csrf
                     <button type="submit" class="btn btn-success bi bi-filetype-xlsx" > Εξαγωγή συγκεντρωτικού αρχείου</button>

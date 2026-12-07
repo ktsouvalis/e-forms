@@ -769,7 +769,7 @@ class FilecollectController extends Controller
                     }
                 }
             }
-            catch(\Exception $e){
+            catch(\Throwable $e){
                 Log::channel('files')->error(Auth::user()->username." failed to read prefilled file $pf: ".$e->getMessage());
             }
             finally{
@@ -831,7 +831,7 @@ class FilecollectController extends Controller
                             }
                         }
                     }
-                    catch(\Exception $e){
+                    catch(\Throwable $e){
                         Log::channel('files')->error(Auth::user()->username." failed to extract file $path: ".$e->getMessage());
                         $entry['status'] = 'Σφάλμα ανάγνωσης αρχείου';
                         $rows = null;
@@ -900,86 +900,149 @@ class FilecollectController extends Controller
         if(($filecollect->template_mode ?? 'blank') === 'prefilled')
             return $this->extract_prefilled_summary($filecollect);
 
+        set_time_limit(0);
+        $username = optional(Auth::user())->username ?? 'system';
         $directory = storage_path("app/file_collects/$filecollect->id");
-        $files = scandir($directory);
-        $excelFiles = array_filter($files, function ($file) {
-            return pathinfo($file, PATHINFO_EXTENSION) === 'xlsx';
-        });
+        if(!is_dir($directory)) mkdir($directory, 0775, true);
+
+        $linesToExtract = max(0, (int)$filecollect->lines_to_extract);
+
+        // --- όλοι οι ενδιαφερόμενοι της συλλογής (είτε απάντησαν είτε όχι) ---
+        $entries = [];
+        foreach($filecollect->stakeholders->load('stakeholder') as $stake){
+            $s = $stake->stakeholder;
+            if($s instanceof Teacher){
+                $entries[] = ['stake' => $stake, 'type' => 'Εκπαιδευτικός', 'id' => $s->afm, 'name' => $s->name.' '.$s->surname];
+            }
+            else if($s instanceof School){
+                $entries[] = ['stake' => $stake, 'type' => 'Σχολείο', 'id' => $s->code, 'name' => $s->name];
+            }
+            else{
+                Log::channel('files')->error("$username filecollect $filecollect->id: stakeholder record $stake->id has no teacher/school, skipped");
+            }
+        }
+        usort($entries, fn($a, $b) => [$a['type'], (string)$a['id']] <=> [$b['type'], (string)$b['id']]);
 
         $spreadsheetOutput = new Spreadsheet();
         $sheetOutput = $spreadsheetOutput->getActiveSheet();
         $new_sheet_row = 1;
+        $log = [];
 
-        //regural expressions to identify the stakeholder from the file name
-        $regex6 = '/(?<!\d)\d{6}(?!\d)/';
-        $regex9 = '/(?<!\d)\d{9}(?!\d)/';
-        $regex7 = '/(?<!\d)\d{7}(?!\d)/';
-        foreach ($excelFiles as $excelFile) {
-            if ($excelFile !== $filecollect->base_file && $excelFile !== $filecollect->template_file) {
-                $filePath = "$directory/$excelFile";
-                if (preg_match($regex9, $filePath, $matches)) {
-                    $stakeholder = Teacher::where('afm', $matches[0])->first();//the number is teacher afm
-                } 
-                else if (preg_match($regex6, $filePath, $matches)) {
-                    $stakeholder = Teacher::where('am', $matches[0])->first();//the number is teacher am
-                }
-                else if (preg_match($regex7, $filePath, $matches)) {
-                    $stakeholder = School::where('code', $matches[0])->first();//the number is school code
-                }
-                try{
-                    $reader = IOFactory::createReader('Xlsx');
-                    $reader->setReadDataOnly(true);
-                    $spreadsheetInput = $reader->load($filePath);
-                    $worksheet = $spreadsheetInput->getActiveSheet();
-                    
-                    
+        foreach($entries as $e){
+            $ident = [$e['type'], $e['id'], $e['name']];
+            $dataRows = [];
+            $fileNames = [];
+            $ok = 0;
+            $failed = 0;
 
-                    $linesToExtract = $filecollect->lines_to_extract;
-                    // Copy the specified number of lines to the new spreadsheet
-                    for ($row = 2; $row <= $linesToExtract + 1; $row++) {
-                        $rowData = [];
+            $files = $e['stake']->file;
+            $files = is_array($files) ? $files : json_decode((string)$files, true);
 
-                        if ($stakeholder instanceof Teacher) {
-                            $rowData[] = 'Εκπαιδευτικός';
-                            $rowData[] = $stakeholder->afm;
-                            $rowData[] = $stakeholder->name.' '.$stakeholder->surname;
-                        } 
-                        else if ($stakeholder instanceof School) {
-                            $rowData[] = 'Σχολείο';
-                            $rowData[] = $stakeholder->code;
-                            $rowData[] = $stakeholder->name;
+            if(empty($files) || !is_array($files)){
+                $status = 'Δεν υπέβαλε';
+            }
+            elseif(!empty($files[0]['blank'])){
+                $status = 'Κενή δήλωση (χωρίς αρχείο)';
+            }
+            else{
+                foreach($files as $f){
+                    $name = basename((string)($f['filename'] ?? ''));
+                    if(strtolower(pathinfo($name, PATHINFO_EXTENSION)) !== 'xlsx') continue;
+                    $fileNames[] = $name;
+                    try{
+                        foreach($this->read_xlsx_lines("$directory/$name", $linesToExtract) as $row){
+                            $dataRows[] = array_merge($ident, $row);
                         }
-
-                        $rowData = array_merge($rowData, $worksheet->rangeToArray("A{$row}:Z{$row}")[0]);
-
-                        $sheetOutput->fromArray($rowData, null, "A{$new_sheet_row}");
-                        $new_sheet_row++;
+                        $ok++;
+                    }
+                    catch(\Throwable $ex){
+                        // το αρχείο δεν ανοίγει -> καταγραφή και συνέχεια με το επόμενο
+                        $failed++;
+                        Log::channel('files')->error("$username failed to extract file $directory/$name: ".$ex->getMessage());
                     }
                 }
-                catch(\Exception $e){
-                    Log::channel('files')->error(Auth::user()->username." failed to extract file $filePath: ".$e->getMessage());
-                    continue;
-                }
-                finally{
-                    
-                    unset($reader);
-                    $spreadsheetInput->disconnectWorksheets();
-                    unset($spreadsheetInput);
-                    unset($worksheet); // Unset the $worksheet variable to free up memory
-                    gc_collect_cycles();
-                }
+                if(!$fileNames)      $status = 'Υπέβαλε, χωρίς αρχείο xlsx';
+                elseif(!$failed)     $status = 'Υπέβαλε';
+                elseif(!$ok)         $status = 'Σφάλμα ανάγνωσης αρχείου';
+                else                 $status = 'Υπέβαλε (σφάλμα ανάγνωσης σε '.$failed.' από '.count($fileNames).' αρχεία)';
             }
+
+            // κάθε ενδιαφερόμενος εμφανίζεται τουλάχιστον μία φορά (με κενά δεδομένα αν δεν υπάρχουν)
+            if(!$dataRows) $dataRows[] = $ident;
+
+            $first = $new_sheet_row;
+            foreach($dataRows as $row){
+                $sheetOutput->fromArray($row, null, "A{$new_sheet_row}");
+                $new_sheet_row++;
+            }
+            $last = $new_sheet_row - 1;
+
+            $log[] = [
+                'type'   => $e['type'],
+                'id'     => (string)$e['id'],
+                'name'   => $e['name'],
+                'status' => $status,
+                'rows'   => $first == $last ? (string)$first : $first.'–'.$last,
+                'file'   => implode(', ', $fileNames),
+            ];
         }
 
-        $writer = new Xlsx($spreadsheetOutput);
+        // φύλλο ελέγχου
+        $ls = $spreadsheetOutput->createSheet();
+        $ls->setTitle('Έλεγχος');
+        $ls->fromArray(['Τύπος', 'Κωδικός/ΑΦΜ', 'Όνομα', 'Κατάσταση', 'Γραμμές στο συγκεντρωτικό', 'Αρχείο'], null, 'A1');
+        $ls->getStyle('A1:F1')->getFont()->setBold(true);
+        $i = 2;
+        foreach($log as $l){
+            $ls->setCellValue("A$i", $l['type']);
+            $ls->setCellValueExplicit("B$i", $l['id'], \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
+            $ls->setCellValue("C$i", $l['name']);
+            $ls->setCellValue("D$i", $l['status']);
+            $ls->setCellValueExplicit("E$i", $l['rows'], \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
+            $ls->setCellValue("F$i", $l['file']);
+            $i++;
+        }
+        foreach(['A', 'B', 'C', 'D', 'E', 'F'] as $L) $ls->getColumnDimension($L)->setAutoSize(true);
+        $spreadsheetOutput->setActiveSheetIndex(0);
+
         $newFilePath = "{$directory}/filecollect".$filecollect->id."_extracted_data.xlsx";
-        $writer->save($newFilePath);
+        (new Xlsx($spreadsheetOutput))->save($newFilePath);
         $spreadsheetOutput->disconnectWorksheets();
-        unset($spreadsheetOutput);
-        unset($writer);
+        unset($spreadsheetOutput, $sheetOutput, $ls);
         gc_collect_cycles();
-        ob_end_clean();
+        while(ob_get_level()) ob_end_clean();
         return response()->download($newFilePath)->deleteFileAfterSend(true);
+    }
+
+    /**
+     * Διαβάζει τις πρώτες $lines γραμμές δεδομένων (από τη γραμμή 2, στήλες A:Z) ενός xlsx.
+     * Πετάει exception αν το αρχείο δεν υπάρχει / είναι κατεστραμμένο – ο καλών το πιάνει.
+     */
+    private function read_xlsx_lines(string $path, int $lines): array{
+        if(!is_file($path) || !is_readable($path) || filesize($path) === 0)
+            throw new Exception('Το αρχείο δεν υπάρχει ή είναι κενό');
+
+        $reader = IOFactory::createReader('Xlsx');
+        if(!$reader->canRead($path))
+            throw new Exception('Το αρχείο δεν είναι έγκυρο xlsx');
+        $reader->setReadDataOnly(true);
+
+        $book = null;
+        try{
+            $book = $reader->load($path);
+            $ws = $book->getActiveSheet();
+            if($lines < 1) return [];
+            $rows = [];
+            for($row = 2; $row <= $lines + 1; $row++){
+                $rows[] = $ws->rangeToArray("A{$row}:Z{$row}")[0];
+            }
+            return $rows;
+        }
+        finally{
+            if($book) $book->disconnectWorksheets();
+            unset($book, $ws, $reader);
+            gc_collect_cycles();
+        }
     }
 
     public function send_personal_message(Request $request){

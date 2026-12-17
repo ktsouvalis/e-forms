@@ -16,12 +16,12 @@ class TeacherEvaluationController extends Controller
         $consultant = Auth::guard('consultant')->user();
         $afm = $consultant->afm;
 
-        $response = Http::withHeaders([
+        $currentResponse = Http::withHeaders([
             'X-API-Key' => 'mysecretapikey',
         ])->get(env('E_DIRECTORATE').'/Evaluation/consultantcurrentlist', [
             'afm' => $consultant->afm,
         ]);
-        $evaluations = collect($response->successful() ? $response->json() : [])
+        $currentEvaluations = collect($currentResponse->successful() ? $currentResponse->json() : [])
             ->sort(function ($a, $b) use ($afm) {
                 $aMine = ($a['A1EvaluatorAFM'] ?? null) === $afm ? 0 : 1;
                 $bMine = ($b['A1EvaluatorAFM'] ?? null) === $afm ? 0 : 1;
@@ -31,7 +31,17 @@ class TeacherEvaluationController extends Controller
             })
             ->values()
             ->all();
-        // dd($evaluations);
+        
+        $completedResponse = Http::withHeaders([
+            'X-API-Key' => 'mysecretapikey',
+        ])->get(env('E_DIRECTORATE').'/Evaluation/consultantcompletedlist', [
+            'afm' => $afm
+        ]);
+        $completedEvaluations = $completedResponse->json() ?? []; // Επιστρέφει array ή null
+
+        //Ένωση σε ένα array
+        $evaluations = array_merge($currentEvaluations, $completedEvaluations);
+        
         $consultant = auth('consultant')->user();
         $snapshot   = EvaluationConsultantSnapshot::firstWhere('consultant_id', $consultant->id);
         $lastVisit  = $snapshot?->updated_at;
